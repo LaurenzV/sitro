@@ -10,14 +10,11 @@ use hayro::RenderCache;
 use hayro::RenderSettings;
 use std::cmp::min;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-#[cfg(feature = "hayro")]
-use std::sync::Arc;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::{env, fs};
 use tempfile::{Builder, TempDir};
@@ -32,7 +29,9 @@ const DOCKER_IMAGE: &str = include_str!("../../docker/backend-image.lock");
 /// once it is done. Requests run concurrently, so that a single container can
 /// serve all rendering threads without a `docker exec` per render.
 const REQUEST_LOOP: &str = r#"
-while read -r id backend scale dir; do
+echo ready
+while read -r id backend scale; do
+    dir="/work/$id"
     (/opt/bin/entrypoint.sh "$backend" "$scale" "$dir" > /dev/null 2> "$dir/stderr"; echo "$id $?") &
 done
 wait
@@ -42,14 +41,13 @@ wait
 pub static RENDER_INSTANCE: LazyLock<Result<Renderer, String>> = LazyLock::new(|| Renderer::new());
 
 /// The requests waiting for a response, or `None` once the container has exited.
-type PendingRequests = Mutex<Option<HashMap<u64, Sender<i32>>>>;
+type PendingRequests = Arc<Mutex<Option<HashMap<String, Sender<i32>>>>>;
 
 /// The renderer used to render PDFs with different backends.
 pub struct Renderer {
     work_dir: TempDir,
     requests: Mutex<ChildStdin>,
-    pending: &'static PendingRequests,
-    next_id: AtomicU64,
+    pending: PendingRequests,
     #[allow(dead_code)]
     child: Child, // The container stops once its stdin is closed.
 }
@@ -71,57 +69,73 @@ impl Renderer {
             .args(["-c", REQUEST_LOOP])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to start docker: {e}"))?;
 
         let requests = child.stdin.take().unwrap();
-        let responses = child.stdout.take().unwrap();
-        let pending: &'static PendingRequests =
-            Box::leak(Box::new(Mutex::new(Some(HashMap::new()))));
+        let mut responses = BufReader::new(child.stdout.take().unwrap());
+        let mut errors = child.stderr.take().unwrap();
 
+        let mut ready = String::new();
+        if responses.read_line(&mut ready).is_err() || ready.trim() != "ready" {
+            let mut error = String::new();
+            let _ = errors.read_to_string(&mut error);
+            let _ = child.wait();
+            return Err(format!(
+                "failed to start Docker container: {}",
+                error.trim()
+            ));
+        }
+
+        thread::spawn(move || io::copy(&mut errors, &mut io::sink()));
+
+        let pending: PendingRequests = Arc::new(Mutex::new(Some(HashMap::new())));
+        let reader_pending = pending.clone();
         thread::spawn(move || {
-            for line in BufReader::new(responses).lines() {
-                let Ok(line) = line else { break };
-                let mut parts = line.split_whitespace();
-                let (Some(id), Some(status)) = (parts.next(), parts.next()) else {
-                    continue;
-                };
-                let (Ok(id), Ok(status)) = (id.parse::<u64>(), status.parse::<i32>()) else {
-                    continue;
-                };
-                let sender = pending.lock().unwrap().as_mut().and_then(|p| p.remove(&id));
-                if let Some(sender) = sender {
-                    let _ = sender.send(status);
+            let mut line = vec![];
+            while matches!(responses.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                let mut parts = text.split_whitespace();
+                if let (Some(id), Some(Ok(status))) =
+                    (parts.next(), parts.next().map(str::parse::<i32>))
+                {
+                    let sender = reader_pending
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|p| p.remove(id));
+                    if let Some(sender) = sender {
+                        let _ = sender.send(status);
+                    }
                 }
+                line.clear();
             }
 
-            *pending.lock().unwrap() = None;
+            *reader_pending.lock().unwrap() = None;
         });
 
         Ok(Self {
             work_dir,
             requests: Mutex::new(requests),
             pending,
-            next_id: AtomicU64::new(0),
             child,
         })
     }
 
     fn request(&self, backend: &Backend, scale: f32, render_id: &str) -> Result<i32, String> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = channel();
         self.pending
             .lock()
             .unwrap()
             .as_mut()
             .ok_or("Docker container exited unexpectedly")?
-            .insert(id, sender);
+            .insert(render_id.to_string(), sender);
 
-        let line = format!("{id} {} {scale} /work/{render_id}\n", backend.name());
+        let line = format!("{render_id} {} {scale}\n", backend.name());
         if let Err(e) = self.requests.lock().unwrap().write_all(line.as_bytes()) {
             if let Some(pending) = self.pending.lock().unwrap().as_mut() {
-                pending.remove(&id);
+                pending.remove(render_id);
             }
             return Err(format!("failed to send render request: {e}"));
         }
