@@ -9,16 +9,14 @@ use hayro::RenderCache;
 #[cfg(feature = "hayro")]
 use hayro::RenderSettings;
 use std::cmp::min;
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-#[cfg(feature = "hayro")]
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
 use std::{env, fs};
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
 use tempfile::{Builder, TempDir};
 use tiny_skia::{Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
@@ -26,18 +24,32 @@ use tiny_skia::{Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 mod quartz;
 
 const DOCKER_IMAGE: &str = include_str!("../../docker/backend-image.lock");
-const DOCKER_START_TIMEOUT: Duration = Duration::from_secs(10);
-const DOCKER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Reads one render request per line and answers each with `<id> <exit status>`
+/// once it is done. Requests run concurrently, so that a single container can
+/// serve all rendering threads without a `docker exec` per render.
+const REQUEST_LOOP: &str = r#"
+echo ready
+while read -r id backend scale; do
+    dir="/work/$id"
+    (/opt/bin/entrypoint.sh "$backend" "$scale" "$dir" > /dev/null 2> "$dir/stderr"; echo "$id $?") &
+done
+wait
+"#;
 
 /// The global render instance.
 pub static RENDER_INSTANCE: LazyLock<Result<Renderer, String>> = LazyLock::new(|| Renderer::new());
 
+/// The requests waiting for a response, or `None` once the container has exited.
+type PendingRequests = Arc<Mutex<Option<HashMap<String, Sender<i32>>>>>;
+
 /// The renderer used to render PDFs with different backends.
 pub struct Renderer {
-    container_id: String,
     work_dir: TempDir,
+    requests: Mutex<ChildStdin>,
+    pending: PendingRequests,
     #[allow(dead_code)]
-    child: Child, // Kept alive to maintain stdin pipe; container dies when this drops
+    child: Child, // The container stops once its stdin is closed.
 }
 
 impl Renderer {
@@ -50,75 +62,87 @@ impl Renderer {
             .tempdir()
             .map_err(|e| e.to_string())?;
 
-        // Start container attached to stdin - when our process dies, stdin closes,
-        // cat exits, and --rm cleans up the container
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "-i", "--entrypoint", "cat", "-v"])
+            .args(["run", "--rm", "-i", "--entrypoint", "bash", "-v"])
             .arg(format!("{}:/work:z", work_dir.path().to_string_lossy()))
             .arg(&docker_image)
+            .args(["-c", REQUEST_LOOP])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to start docker: {e}"))?;
 
-        // Poll until the container is running
-        let start = Instant::now();
-        let container_id = loop {
-            let output = Command::new("docker")
-                .args([
-                    "ps",
-                    "-q",
-                    "-l",
-                    "--filter",
-                    &format!("ancestor={docker_image}"),
-                ])
-                .output()
-                .map_err(|e| format!("failed to get container id: {e}"))?;
+        let requests = child.stdin.take().unwrap();
+        let mut responses = BufReader::new(child.stdout.take().unwrap());
+        let mut errors = child.stderr.take().unwrap();
 
-            if !output.status.success() {
-                let error = String::from_utf8_lossy(&output.stderr);
-                let error = error.trim();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(if error.is_empty() {
-                    format!("failed to query Docker: {}", output.status)
-                } else {
-                    format!("failed to query Docker: {error}")
-                });
+        let mut ready = String::new();
+        if responses.read_line(&mut ready).is_err() || ready.trim() != "ready" {
+            let mut error = String::new();
+            let _ = errors.read_to_string(&mut error);
+            let _ = child.wait();
+            return Err(format!(
+                "failed to start Docker container: {}",
+                error.trim()
+            ));
+        }
+
+        thread::spawn(move || io::copy(&mut errors, &mut io::sink()));
+
+        let pending: PendingRequests = Arc::new(Mutex::new(Some(HashMap::new())));
+        let reader_pending = pending.clone();
+        thread::spawn(move || {
+            let mut line = vec![];
+            while matches!(responses.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                let text = String::from_utf8_lossy(&line);
+                let mut parts = text.split_whitespace();
+                if let (Some(id), Some(Ok(status))) =
+                    (parts.next(), parts.next().map(str::parse::<i32>))
+                {
+                    let sender = reader_pending
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .and_then(|p| p.remove(id));
+                    if let Some(sender) = sender {
+                        let _ = sender.send(status);
+                    }
+                }
+                line.clear();
             }
 
-            let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !id.is_empty() {
-                break id;
-            }
-
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| format!("failed to check Docker container process: {e}"))?
-            {
-                return Err(format!(
-                    "Docker container exited before it started: {status}"
-                ));
-            }
-
-            if start.elapsed() >= DOCKER_START_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "timed out waiting for Docker container after {} seconds",
-                    DOCKER_START_TIMEOUT.as_secs()
-                ));
-            }
-
-            thread::sleep(DOCKER_POLL_INTERVAL);
-        };
+            *reader_pending.lock().unwrap() = None;
+        });
 
         Ok(Self {
-            container_id,
             work_dir,
+            requests: Mutex::new(requests),
+            pending,
             child,
         })
+    }
+
+    fn request(&self, backend: &Backend, scale: f32, render_id: &str) -> Result<i32, String> {
+        let (sender, receiver) = channel();
+        self.pending
+            .lock()
+            .unwrap()
+            .as_mut()
+            .ok_or("Docker container exited unexpectedly")?
+            .insert(render_id.to_string(), sender);
+
+        let line = format!("{render_id} {} {scale}\n", backend.name());
+        if let Err(e) = self.requests.lock().unwrap().write_all(line.as_bytes()) {
+            if let Some(pending) = self.pending.lock().unwrap().as_mut() {
+                pending.remove(render_id);
+            }
+            return Err(format!("failed to send render request: {e}"));
+        }
+
+        receiver
+            .recv()
+            .map_err(|_| "Docker container exited unexpectedly".to_string())
     }
 
     /// Render a PDF using the specified backend.
@@ -151,23 +175,14 @@ impl Renderer {
         // Write input PDF
         fs::write(render_dir.join("file.pdf"), buf).map_err(|e| e.to_string())?;
 
-        // Execute render command
-        let output = Command::new("docker")
-            .args(["exec", &self.container_id, "/opt/bin/entrypoint.sh"])
-            .args([
-                &backend.name(),
-                &options.scale.to_string(),
-                &format!("/work/{render_id}"),
-            ])
-            .output()
-            .map_err(|e| format!("docker exec failed: {e}"))?;
-
-        if !output.status.success() {
+        let status = self.request(backend, options.scale, &render_id);
+        if status != Ok(0) {
+            let stderr = fs::read_to_string(render_dir.join("stderr")).unwrap_or_default();
             let _ = fs::remove_dir_all(&render_dir);
-            return Err(format!(
-                "render failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
+            return Err(match status {
+                Ok(_) => format!("render failed: {stderr}"),
+                Err(e) => e,
+            });
         }
 
         let result = read_output_files(&render_dir, r"(?m)out-(\d+).png");
