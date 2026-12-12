@@ -50,10 +50,13 @@ impl Renderer {
             .tempdir()
             .map_err(|e| e.to_string())?;
 
+        let container_name = format!("sitro-{}", uuid::Uuid::new_v4());
+
         // Start container attached to stdin - when our process dies, stdin closes,
         // cat exits, and --rm cleans up the container
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "-i", "--entrypoint", "cat", "-v"])
+            .args(["run", "--rm", "-i", "--name", &container_name])
+            .args(["--entrypoint", "cat", "-v"])
             .arg(format!("{}:/work:z", work_dir.path().to_string_lossy()))
             .arg(&docker_image)
             .stdin(Stdio::piped())
@@ -66,13 +69,7 @@ impl Renderer {
         let start = Instant::now();
         let container_id = loop {
             let output = Command::new("docker")
-                .args([
-                    "ps",
-                    "-q",
-                    "-l",
-                    "--filter",
-                    &format!("ancestor={docker_image}"),
-                ])
+                .args(["ps", "-q", "--filter", &format!("name=^{container_name}$")])
                 .output()
                 .map_err(|e| format!("failed to get container id: {e}"))?;
 
