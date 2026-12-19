@@ -1,47 +1,71 @@
-import { strict as assert } from "assert";
 import fs from "fs";
 import path from "path";
-import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import { AnnotationMode, getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
-async function renderPDF(pdfPath, outputRoot, scaleFactor) {
-    const data = new Uint8Array(fs.readFileSync(pdfPath));
+function parseArgs(argv) {
+    const [pdfPath, outputRoot, scale, ...rest] = argv;
+    if (!pdfPath || !outputRoot || !scale) {
+        throw new Error("usage: pdfjs_render.mjs <pdf> <output dir> <scale> [--pages 1,3] [--password pw] [--no-annotations]");
+    }
+    const args = { pdfPath, outputRoot, scale: parseFloat(scale), pages: null, password: undefined, annotations: true };
+    for (let i = 0; i < rest.length; i++) {
+        switch (rest[i]) {
+            case "--pages":
+                args.pages = rest[++i].split(",").map((p) => parseInt(p, 10));
+                break;
+            case "--password":
+                args.password = rest[++i];
+                break;
+            case "--no-annotations":
+                args.annotations = false;
+                break;
+            default:
+                throw new Error(`unknown argument ${rest[i]}`);
+        }
+    }
+    return args;
+}
 
-    const loadingTask = getDocument({
+async function renderPDF(args) {
+    const data = new Uint8Array(fs.readFileSync(args.pdfPath));
+    const pdfDocument = await getDocument({
         data,
+        password: args.password,
         cMapUrl: "node_modules/pdfjs-dist/cmaps/",
         cMapPacked: true,
         standardFontDataUrl: "node_modules/pdfjs-dist/standard_fonts/",
-    });
+    }).promise;
+    const canvasFactory = pdfDocument.canvasFactory;
+    const pages = args.pages ?? Array.from({ length: pdfDocument.numPages }, (_, i) => i + 1);
+    const failed = [];
 
-    try {
-        const pdfDocument = await loadingTask.promise;
-        const canvasFactory = pdfDocument.canvasFactory;
-
-        for (let pageNum = 1; pageNum <= pdfDocument.numPages; pageNum++) {
+    for (const pageNum of pages) {
+        try {
             const page = await pdfDocument.getPage(pageNum);
-            const viewport = page.getViewport({ scale: scaleFactor });
+            const viewport = page.getViewport({ scale: args.scale });
             const canvasAndContext = canvasFactory.create(viewport.width, viewport.height);
-            const renderContext = { canvasContext: canvasAndContext.context, viewport };
-
-            const renderTask = page.render(renderContext);
-            await renderTask.promise;
-
+            await page.render({
+                canvasContext: canvasAndContext.context,
+                viewport,
+                annotationMode: args.annotations ? AnnotationMode.ENABLE : AnnotationMode.DISABLE,
+            }).promise;
             const image = canvasAndContext.canvas.toBuffer("image/png");
-            const outputPath = path.join(outputRoot, `page-${pageNum}.png`);
-            fs.writeFileSync(outputPath, image);
-
+            fs.writeFileSync(path.join(args.outputRoot, `page-${pageNum}.png`), image);
             page.cleanup();
             canvasFactory.destroy(canvasAndContext);
+        } catch (reason) {
+            failed.push(`page ${pageNum}: ${reason}`);
         }
-    } catch (reason) {
-        console.error(reason);
-        process.exitCode = 1;
+    }
+
+    if (failed.length > 0) {
+        throw new Error(failed.join("\n"));
     }
 }
 
-const [pdfPath, outputRoot, scale] = process.argv.slice(2);
-assert(pdfPath, "No PDF path provided");
-assert(outputRoot, "No output root directory provided");
-assert(scale, "No scale factor provided");
-
-await renderPDF(pdfPath, outputRoot, parseFloat(scale));
+try {
+    await renderPDF(parseArgs(process.argv.slice(2)));
+} catch (reason) {
+    console.error(String(reason?.message ?? reason));
+    process.exitCode = 1;
+}

@@ -1,4 +1,4 @@
-workspace = { members = ["src/pdfium"] }
+workspace = { members = ["src/pdfium", "src/server"] }
 [package]
 name = "sitro"
 version = "0.2.2"
@@ -11,10 +11,7 @@ hayro = ["dep:hayro"]
 [dependencies]
 imagesize = "0.12.0"
 rayon = "1.8.1"
-regex = "1.10.2"
-tempfile = "3"
 tiny-skia = "0.11.4"
-uuid = { version = "1", features = ["v4"] }
 walkdir = "2.4.0"
 hayro = { git = "https://github.com/LaurenzV/hayro.git", rev = "c9d699db74348be476b241563e4cabeb79935e90", features = ["embed-fonts"], optional = true }
 
