@@ -7,11 +7,16 @@ edition = "2024"
 [features]
 default = ["hayro"]
 hayro = ["dep:hayro"]
+cli = ["dep:tiny-skia", "dep:ttf-parser"]
+
+[[bin]]
+name = "sitro"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
-rayon = "1.8.1"
-tiny-skia = "0.11.4"
-walkdir = "2.4.0"
+tiny-skia = { version = "0.11.4", optional = true }
+ttf-parser = { version = "0.25", optional = true }
 hayro = { git = "https://github.com/LaurenzV/hayro.git", rev = "c9d699db74348be476b241563e4cabeb79935e90", features = ["embed-fonts"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
