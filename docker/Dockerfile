@@ -214,7 +214,12 @@ FROM base AS final
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     default-jre-headless \
-    && rm -rf /var/lib/apt/lists/*
+    fontconfig \
+    fonts-dejavu-core \
+    fonts-noto-cjk \
+    fonts-urw-base35 \
+    && rm -rf /var/lib/apt/lists/* \
+    && fc-cache -f
 
 COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 

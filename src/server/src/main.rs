@@ -251,7 +251,7 @@ impl Job<'_> {
     }
 
     fn dpi(&self) -> String {
-        format!("{:.0}", self.request.scale * 72.0)
+        (self.request.scale * 72.0).to_string()
     }
 
     fn page_list(&self) -> Option<String> {
@@ -308,7 +308,12 @@ impl Job<'_> {
     }
 
     fn poppler(&self) -> Result<(), Failure> {
-        let mut common = vec!["-r".to_string(), self.dpi(), "-png".to_string()];
+        let mut common = vec![
+            "-r".to_string(),
+            self.dpi(),
+            "-cropbox".to_string(),
+            "-png".to_string(),
+        ];
         if !self.request.annotations {
             common.push("-hide-annotations".to_string());
         }
@@ -348,6 +353,7 @@ impl Job<'_> {
             "-sDEVICE=png16m".to_string(),
             "-dGraphicsAlphaBits=4".to_string(),
             "-dTextAlphaBits=4".to_string(),
+            "-dUseCropBox".to_string(),
             format!("-r{}", self.dpi()),
         ];
         if let Some(password) = &self.request.password {
