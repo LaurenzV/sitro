@@ -1,13 +1,9 @@
-use crate::renderer::{Backend, RENDER_INSTANCE, RenderOptions};
 use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::ParallelIterator;
+use sitro::{Backend, RENDER_INSTANCE, RenderOptions};
 use std::path::{Path, PathBuf};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use walkdir::WalkDir;
-
-#[allow(dead_code)]
-mod protocol;
-mod renderer;
 
 fn main() {
     let _ = std::fs::remove_dir_all("test");
@@ -33,29 +29,34 @@ fn main() {
         .filter(|e| e.file_type().is_file() && e.file_name().to_string_lossy().ends_with(".pdf"))
         .collect();
 
-    let instance = RENDER_INSTANCE.as_ref().unwrap();
-
-    let options = RenderOptions { scale: 1.0 };
+    let instance = &*RENDER_INSTANCE;
+    let options = RenderOptions::default();
 
     files.par_iter().for_each(|entry| {
         let pdf_path = entry.path();
         let file = std::fs::read(pdf_path).unwrap();
 
-        let rendered_pages: Vec<_> = backends
+        let rendered_pages: Vec<Vec<Pixmap>> = backends
             .par_iter()
-            .map(|backend| {
-                println!(
-                    "rendering {} with {}",
-                    pdf_path.to_string_lossy(),
-                    backend.name()
-                );
-                instance
-                    .render_as_pixmap(backend, &file, &options, Some(1.0 / 50.0))
-                    .unwrap()
+            .filter_map(|&backend| {
+                println!("rendering {} with {backend}", pdf_path.to_string_lossy());
+                match instance.render(backend, &file, &options) {
+                    Ok(pages) => pages
+                        .iter()
+                        .map(|png| Pixmap::decode_png(png).ok())
+                        .collect(),
+                    Err(e) => {
+                        eprintln!("{}: {backend}: {e}", pdf_path.to_string_lossy());
+                        None
+                    }
+                }
             })
             .collect();
+        let Some(page_count) = rendered_pages.iter().map(Vec::len).min() else {
+            return;
+        };
 
-        for i in 0..rendered_pages[0].len() {
+        for i in 0..page_count {
             let width = rendered_pages
                 .iter()
                 .map(|pixmaps| pixmaps[i].width())
@@ -70,8 +71,8 @@ fn main() {
 
             let mut cursor = 0.0;
 
-            for j in 0..backends.len() {
-                let cur_pixmap = rendered_pages[j][i].as_ref();
+            for pages in &rendered_pages {
+                let cur_pixmap = pages[i].as_ref();
                 pixmap.draw_pixmap(
                     0,
                     0,

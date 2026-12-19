@@ -5,11 +5,7 @@ use sitro::{Backend, RENDER_INSTANCE, RenderOptions};
 const TEST_PDF: &[u8] = include_bytes!("../assets/font_cid_1.pdf");
 
 fn test_backend(backend: Backend) {
-    let renderer = RENDER_INSTANCE
-        .as_ref()
-        .expect("Failed to initialize renderer");
-    let options = RenderOptions::default();
-    let result = renderer.render(&backend, TEST_PDF, &options);
+    let result = RENDER_INSTANCE.render(backend, TEST_PDF, &RenderOptions::default());
 
     match result {
         Ok(pages) => {

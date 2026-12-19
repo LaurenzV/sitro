@@ -1,6 +1,7 @@
 #![allow(unsafe_code)]
 
-use crate::renderer::{RenderOptions, RenderedDocument, RenderedPage};
+use crate::renderer::{PartialRender, RenderedPage, page_numbers};
+use crate::{RenderError, RenderOptions};
 use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
 use core_graphics::base::kCGBitmapByteOrderDefault;
@@ -11,10 +12,12 @@ use core_graphics::image::CGImageAlphaInfo;
 use foreign_types::ForeignType;
 use objc2::{AnyThread, rc::autoreleasepool};
 use objc2_core_graphics::CGContext as ObjcCGContext;
-use objc2_foundation::NSData;
+use objc2_foundation::{NSData, NSString};
 use objc2_pdf_kit::{PDFDisplayBox, PDFDocument, PDFPage};
 use std::ffi::c_void;
 use std::ptr;
+
+const MAX_PIXELS: usize = 1 << 28;
 
 #[repr(C)]
 struct __CFMutableData(c_void);
@@ -44,25 +47,44 @@ unsafe extern "C" {
     fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
 }
 
-pub fn render(buf: &[u8], options: &RenderOptions) -> Result<RenderedDocument, String> {
+pub(crate) fn render(buf: &[u8], options: &RenderOptions) -> PartialRender {
     autoreleasepool(|_| {
         let data = unsafe { NSData::dataWithBytes_length(buf.as_ptr().cast(), buf.len()) };
-        let document = unsafe { PDFDocument::initWithData(PDFDocument::alloc(), &data) }
-            .ok_or_else(|| "Failed to create PDF document".to_string())?;
-        let page_count = unsafe { document.pageCount() };
-        let mut pages: Vec<RenderedPage> = Vec::with_capacity(page_count);
-
-        for page_num in 0..page_count {
-            let page = unsafe { document.pageAtIndex(page_num) }
-                .ok_or_else(|| format!("Failed to get page {}", page_num + 1))?;
-            pages.push(render_page(&page, options.scale)?);
+        let Some(document) = (unsafe { PDFDocument::initWithData(PDFDocument::alloc(), &data) })
+        else {
+            return PartialRender::failed(RenderError::Failed("couldn't open the document".into()));
+        };
+        if unsafe { document.isLocked() } {
+            let password = NSString::from_str(options.password.as_deref().unwrap_or(""));
+            if !unsafe { document.unlockWithPassword(&password) } {
+                return PartialRender::failed(RenderError::Failed("wrong password".into()));
+            }
         }
 
-        Ok(pages)
+        let page_count = unsafe { document.pageCount() };
+        let mut result = PartialRender::default();
+        for number in page_numbers(&options.pages, page_count) {
+            let index = number as usize - 1;
+            let page = if index < page_count {
+                unsafe { document.pageAtIndex(index) }
+            } else {
+                None
+            };
+            let rendered = match page {
+                Some(page) => render_page(&page, options),
+                None => Err("the page doesn't exist".to_string()),
+            };
+            match rendered {
+                Ok(png) => result.pages.push((number, png)),
+                Err(e) => result.failed_pages.push((number, RenderError::Failed(e))),
+            }
+        }
+        result
     })
 }
 
-fn render_page(page: &PDFPage, scale: f32) -> Result<RenderedPage, String> {
+fn render_page(page: &PDFPage, options: &RenderOptions) -> Result<RenderedPage, String> {
+    let scale = options.scale;
     let crop_box = unsafe { page.boundsForBox(PDFDisplayBox::CropBox) };
     let rotation = unsafe { page.rotation() };
     let (width, height) =
@@ -76,7 +98,12 @@ fn render_page(page: &PDFPage, scale: f32) -> Result<RenderedPage, String> {
     let scaled_height = (height * scale as f64).ceil() as usize;
 
     if scaled_width == 0 || scaled_height == 0 {
-        return Err("Invalid page dimensions".to_string());
+        return Err("invalid page dimensions".to_string());
+    }
+    if scaled_width.saturating_mul(scaled_height) > MAX_PIXELS {
+        return Err(format!(
+            "{scaled_width}×{scaled_height} pixels are too many to render"
+        ));
     }
 
     let color_space = CGColorSpace::create_device_rgb();
@@ -102,7 +129,7 @@ fn render_page(page: &PDFPage, scale: f32) -> Result<RenderedPage, String> {
 
     // PDFKit draws annotations, which CGContextDrawPDFPage omits.
     unsafe {
-        page.setDisplaysAnnotations(true);
+        page.setDisplaysAnnotations(options.annotations);
         page.drawWithBox_toContext(
             PDFDisplayBox::CropBox,
             &*(context.as_ptr() as *const ObjcCGContext),
