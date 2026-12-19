@@ -1,6 +1,6 @@
 # sitro
 
-A Rust library for rendering PDFs with multiple backends to compare output across different PDF engines.
+A Rust library and command-line tool for rendering PDFs with multiple backends to compare output across different PDF engines.
 
 ## Backends
 
@@ -14,15 +14,47 @@ A Rust library for rendering PDFs with multiple backends to compare output acros
 | pdf.js | Firefox | Docker |
 | serenity | SerenityOS | Docker |
 | quartz | Apple Preview | macOS native |
-| hayro | - | native |
+| hayro | - | native (`hayro` feature) |
+
+All backends render the CropBox, except Serenity, which renders the MediaBox. MuPDF and Serenity can't hide annotations, and Serenity can't open AES-256 encrypted documents.
 
 ## Setup
 
-Docker must be installed and running. Sitro automatically uses the Docker image pinned to the crate by its multi-platform manifest digest and pulls it when it is not available locally.
+Quartz and hayro need no setup. The other backends need Docker to be installed and running: sitro uses the Docker image pinned to the crate by its multi-platform manifest digest and pulls it when it isn't available locally. The container starts with the first render that needs it and starts again if it stops. It runs as an unprivileged user without network access or capabilities. Windows isn't supported.
 
-That's it. When accessing the global render instance, sitro will automatically spawn a Docker container that contains the utilities necessary for rendering the PDFs with the given backend.
+## Library
 
-Set `SITRO_DOCKER_IMAGE` to override the image, for example when testing a local build.
+```rust
+use sitro::{Backend, Pages, RENDER_INSTANCE, RenderOptions};
+
+let pdf = std::fs::read("file.pdf").unwrap();
+let options = RenderOptions::default().with_scale(2.0).with_pages(Pages::only([1]));
+let pages = RENDER_INSTANCE.render(Backend::Pdfium, &pdf, &options).unwrap();
+std::fs::write("page-1.png", &pages[0]).unwrap();
+```
+
+`RenderOptions` also takes a password, whether to render annotations, and a timeout (two minutes by default). `render_partial` keeps the pages that could be rendered and reports why each of the others failed.
+
+These environment variables configure the renderer (see `RendererBuilder`):
+
+| Variable | Effect |
+|---|---|
+| `SITRO_DOCKER_IMAGE` | Use another image, e.g. a local build |
+| `SITRO_DOCKER` | Path of the `docker` executable |
+| `SITRO_DOCKER_PLATFORM` | Image platform to run, e.g. `linux/amd64` |
+| `SITRO_NO_PULL` | Fail instead of pulling a missing image |
+| `SITRO_MAX_JOBS` | How many Docker renders run at the same time |
+| `SITRO_JOB_MEMORY_MB` | Memory limit of one Docker render (default 4096) |
+| `SITRO_CONTAINER_MEMORY_MB` | Memory limit of the whole container (default none) |
+
+## Command line
+
+```bash
+cargo install --git https://github.com/LaurenzV/sitro --features cli
+sitro file.pdf
+```
+
+`sitro` renders the PDF with every available backend and writes one labeled grid per page. `sitro --help` lists the options, e.g. `-p 2-4` for pages, `-b pdfium,mupdf` for backends, and `--hayro DIR` to add a hayro checkout.
 
 ## Testing a local image
 
