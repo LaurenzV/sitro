@@ -24,21 +24,28 @@ That's it. When accessing the global render instance, sitro will automatically s
 
 Set `SITRO_DOCKER_IMAGE` to override the image, for example when testing a local build.
 
+## Testing a local image
+
+```bash
+./docker/image.sh build
+SITRO_DOCKER_IMAGE=sitro-local:dev cargo test
+```
+
 ## Publishing the Docker image
 
-Update `version` in `Cargo.toml`, then run:
+Releases are built by the manual `Release Docker image` workflow:
 
-```bash
-./docker/build-and-push.sh
-```
+1. Update `version` in `Cargo.toml` and merge it into `main`.
+2. Start the workflow on `main` under Actions. It builds the image natively on amd64 and arm64 and runs the tests against each, without access to any credentials. After you approve the `release` environment, it pushes exactly the tested images as `<version>-amd64` and `<version>-arm64` and combines them into the `<version>` tag. It refuses to run if `<version>` exists; the architecture tags of a release that failed halfway are overwritten by a rerun.
+3. Pin the published image and commit the lock file:
 
-The script builds and tests a local image before publishing the immutable, multi-platform image tagged with the crate version. It then updates `docker/backend-image.lock` with the manifest digest. Commit the updated lock file before publishing the crate. Dependencies that link to the corresponding Git commit automatically use the pinned image. Version tags must not contain SemVer build metadata (`+...`) because `+` is not valid in a Docker tag.
+   ```bash
+   ./docker/image.sh sync-lock
+   ```
 
-If the image was pushed but the script was interrupted before updating the lock file, recover it with:
+Dependencies that link to that commit then use the pinned image. Version tags must not contain SemVer build metadata (`+...`) because `+` is not valid in a Docker tag.
 
-```bash
-./docker/build-and-push.sh --sync-lock
-```
+The workflow needs a `release` environment that requires a reviewer and only allows deployments from `main`, holding a Docker Hub access token (read and write, no delete) as `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. Making the `<version>` tags immutable on Docker Hub, with a rule such as `^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$` that leaves the architecture tags mutable, guards against overwrites as well.
 
 ## Note
 

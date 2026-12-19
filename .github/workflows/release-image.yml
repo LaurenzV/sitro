@@ -1,0 +1,157 @@
+name: Release Docker image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: docker.io/vallaris/sitro-backends
+  TAGS_API: https://hub.docker.com/v2/namespaces/vallaris/repositories/sitro-backends/tags
+
+jobs:
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Require main
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Releases can only be made from main, not $GITHUB_REF" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the crate version
+        id: version
+        run: |
+          version="$(sed -nE 's/^version = "([^"]+)"$/\1/p' Cargo.toml | head -n 1)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid crate version: $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Refuse to overwrite an existing tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: ./.github/workflows/require-new-tags.sh "$VERSION"
+
+  build:
+    name: Build and test (${{ matrix.arch }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.33.0@sha256:6c2fa84a6b61ccd72899dde4239f8d5717f05f9a8ca6f3cad185fb1a95a94de3
+
+      - name: Build
+        run: |
+          docker buildx build \
+            --platform "linux/${{ matrix.arch }}" \
+            --build-arg BUILD_JOBS="$(nproc)" \
+            -f docker/Dockerfile \
+            -t sitro-release-test \
+            --load \
+            .
+
+      - name: Save the image
+        run: |
+          set -o pipefail
+          docker save sitro-release-test | gzip > "image-${{ matrix.arch }}.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Test
+        env:
+          SITRO_DOCKER_IMAGE: sitro-release-test
+          SITRO_REQUIRE_DOCKER: "1"
+        run: cargo test --locked --workspace --all-features
+
+  publish:
+    name: Publish
+    needs: [prepare, build]
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
+
+      - name: Refuse to overwrite an existing tag
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./.github/workflows/require-new-tags.sh "$VERSION"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push the tested images and tag them
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -o pipefail
+          refs=()
+          for arch in amd64 arm64; do
+            docker load --input "images/image-$arch.tar.gz"
+            docker tag sitro-release-test "$IMAGE:$VERSION-$arch"
+            pushed="$(docker push "$IMAGE:$VERSION-$arch" | sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' | tail -n 1)"
+            if [[ ! "$pushed" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Couldn't read the pushed digest of $arch" >&2
+              exit 1
+            fi
+            refs+=("$IMAGE@$pushed")
+            docker image rm sitro-release-test "$IMAGE:$VERSION-$arch"
+          done
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "${refs[@]}"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid image digest: $digest" >&2
+            exit 1
+          fi
+          echo "Published \`$IMAGE:$VERSION@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Run \`./docker/image.sh sync-lock\` to pin it." >> "$GITHUB_STEP_SUMMARY"
