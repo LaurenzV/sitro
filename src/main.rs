@@ -1,4 +1,4 @@
-use crate::renderer::{Backend, RenderOptions, RENDER_INSTANCE};
+use crate::renderer::{Backend, RENDER_INSTANCE, RenderOptions};
 use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::ParallelIterator;
 use std::path::{Path, PathBuf};

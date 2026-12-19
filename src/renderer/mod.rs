@@ -1,13 +1,13 @@
 #[cfg(feature = "hayro")]
+use hayro::RenderCache;
+#[cfg(feature = "hayro")]
+use hayro::RenderSettings;
+#[cfg(feature = "hayro")]
 use hayro::hayro_interpret::InterpreterSettings;
 #[cfg(feature = "hayro")]
 use hayro::hayro_syntax::Pdf;
 #[cfg(feature = "hayro")]
 use hayro::vello_cpu::color::AlphaColor;
-#[cfg(feature = "hayro")]
-use hayro::RenderCache;
-#[cfg(feature = "hayro")]
-use hayro::RenderSettings;
 use std::cmp::min;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
