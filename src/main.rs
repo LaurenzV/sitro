@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use tiny_skia::{Pixmap, PixmapPaint, Transform};
 use walkdir::WalkDir;
 
+#[allow(dead_code)]
+mod protocol;
 mod renderer;
 
 fn main() {

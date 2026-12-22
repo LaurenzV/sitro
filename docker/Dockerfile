@@ -40,10 +40,20 @@ FROM rust-build AS pdfium
 
 ARG BUILD_JOBS
 WORKDIR /build/pdfium
-COPY src/pdfium/Cargo.toml src/pdfium/Cargo.lock* ./
+COPY src/pdfium/Cargo.toml ./
+COPY Cargo.lock ./
 COPY src/pdfium/src ./src
 
 RUN cp /opt/pdfium/lib/libpdfium.so /usr/lib/ && ldconfig
+RUN cargo build --release -j "$BUILD_JOBS"
+
+FROM rust-build AS server
+
+ARG BUILD_JOBS
+WORKDIR /build/server
+COPY src/protocol.rs /build/protocol.rs
+COPY src/server/Cargo.toml ./
+COPY src/server/src ./src
 RUN cargo build --release -j "$BUILD_JOBS"
 
 FROM source-download-base AS poppler-source
@@ -207,6 +217,7 @@ COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
 
 RUN mkdir -p /opt/bin
 
+COPY --from=server /build/server/target/release/sitro-server /opt/bin/sitro-server
 COPY --from=pdfium /build/pdfium/target/release/pdfium /opt/bin/pdfium
 COPY --from=pdfium /usr/lib/libpdfium.so /usr/lib/libpdfium.so
 COPY --from=poppler-build /build/poppler-26.07.0/build/utils/pdftoppm /opt/bin/pdftoppm
@@ -223,11 +234,10 @@ COPY --from=lagom-build /build/serenity/Build/lagom/Root/res /opt/serenity/res
 
 RUN ldconfig
 
-COPY docker/entrypoint.sh /opt/bin/entrypoint.sh
-RUN chmod +x /opt/bin/entrypoint.sh
-
 ENV GS_LIB=/opt/ghostscript/Resource/Init:/opt/ghostscript/Resource/Font:/opt/ghostscript/iccprofiles
 ENV PATH="/opt/bin:${PATH}"
 
-WORKDIR /work
-ENTRYPOINT ["/opt/bin/entrypoint.sh"]
+RUN useradd --system --create-home --uid 10001 sitro
+USER sitro
+
+ENTRYPOINT ["/opt/bin/sitro-server"]

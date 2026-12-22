@@ -1,45 +1,99 @@
 use image::ImageFormat;
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
 use std::io::Cursor;
-use std::path::Path;
+use std::process::ExitCode;
 
-fn main() -> Result<(), String> {
-    let pdfium =
-        Pdfium::new(Pdfium::bind_to_system_library().map_err(|_| "failed to link to pdfium")?);
+struct Args {
+    input: String,
+    output: String,
+    scale: f32,
+    pages: Option<Vec<u32>>,
+    password: Option<String>,
+    annotations: bool,
+}
 
-    let args: Vec<_> = std::env::args().collect();
-    let input_path = Path::new(args.get(1).ok_or("input path missing")?);
-    let output_path = Path::new(args.get(2).ok_or("output path missing")?);
-    let scale = args
-        .get(3)
-        .unwrap_or(&"1".to_string())
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let input = it.next().ok_or("input path missing")?;
+    let output = it.next().ok_or("output path missing")?;
+    let scale = it
+        .next()
+        .unwrap_or_else(|| "1".to_string())
         .parse::<f32>()
         .map_err(|_| "invalid scale")?;
-
-    let file = std::fs::read(input_path).map_err(|_| "couldnt read input file")?;
-
-    let document = pdfium
-        .load_pdf_from_byte_slice(&file, None)
-        .map_err(|_| "unable to load pdf document".to_string())?;
-
-    for (count, page) in document.pages().iter().enumerate() {
-        let mut output_buffer = Cursor::new(vec![]);
-        let image = page
-            .render_with_config(&PdfRenderConfig::new().scale_page_by_factor(scale))
-            .map_err(|_| "unable to render pdf document")?
-            .as_image()
-            .map_err(|_| "unable to render pdf document")?;
-        image
-            .write_to(&mut output_buffer, ImageFormat::Png)
-            .map_err(|_| "unable to render pdf document")?;
-
-        let real_out_path = output_path
-            .to_string_lossy()
-            .replace("%d", &(count + 1).to_string());
-
-        std::fs::write(real_out_path, output_buffer.into_inner())
-            .map_err(|_| "couldn't write output file")?;
+    let mut args = Args {
+        input,
+        output,
+        scale,
+        pages: None,
+        password: None,
+        annotations: true,
+    };
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--pages" => {
+                let list = it.next().ok_or("--pages needs a value")?;
+                let pages = list
+                    .split(',')
+                    .map(|p| p.parse::<u32>().ok().filter(|&p| p > 0))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("invalid page list")?;
+                args.pages = Some(pages);
+            }
+            "--password" => args.password = Some(it.next().ok_or("--password needs a value")?),
+            "--no-annotations" => args.annotations = false,
+            other => return Err(format!("unknown argument {other}")),
+        }
     }
+    Ok(args)
+}
 
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let pdfium =
+        Pdfium::new(Pdfium::bind_to_system_library().map_err(|_| "failed to link to pdfium")?);
+    let file = std::fs::read(&args.input).map_err(|_| "couldn't read input file")?;
+    let document = pdfium
+        .load_pdf_from_byte_slice(&file, args.password.as_deref())
+        .map_err(|e| format!("unable to load pdf document: {e}"))?;
+
+    let pages = document.pages();
+    let numbers: Vec<u32> = match &args.pages {
+        Some(pages) => pages.clone(),
+        None => (1..=pages.len() as u32).collect(),
+    };
+    let config = PdfRenderConfig::new()
+        .scale_page_by_factor(args.scale)
+        .render_annotations(args.annotations)
+        .render_form_data(args.annotations);
+
+    for number in numbers {
+        let render = || -> Result<(), String> {
+            let page = pages.get((number - 1) as _).map_err(|e| e.to_string())?;
+            let bitmap = page
+                .render_with_config(&config)
+                .map_err(|e| e.to_string())?;
+            let image = bitmap.as_image().map_err(|e| e.to_string())?;
+            let mut png = Cursor::new(vec![]);
+            image
+                .write_to(&mut png, ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            let path = args.output.replace("%d", &number.to_string());
+            std::fs::write(path, png.into_inner()).map_err(|e| e.to_string())
+        };
+        if let Err(e) = render() {
+            println!("page {number} {}", e.replace('\n', " "));
+        }
+    }
     Ok(())
 }

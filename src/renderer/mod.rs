@@ -1,3 +1,4 @@
+use crate::protocol::{RenderRequest, Request, Response};
 #[cfg(feature = "hayro")]
 use hayro::RenderCache;
 #[cfg(feature = "hayro")]
@@ -9,112 +10,33 @@ use hayro::hayro_syntax::Pdf;
 #[cfg(feature = "hayro")]
 use hayro::vello_cpu::color::AlphaColor;
 use std::cmp::min;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::env;
 #[cfg(feature = "hayro")]
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::{env, fs};
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
-use tempfile::{Builder, TempDir};
 use tiny_skia::{Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 
+mod docker;
 #[cfg(target_os = "macos")]
 mod quartz;
 
 const DOCKER_IMAGE: &str = include_str!("../../docker/backend-image.lock");
-const DOCKER_START_TIMEOUT: Duration = Duration::from_secs(10);
-const DOCKER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The global render instance.
 pub static RENDER_INSTANCE: LazyLock<Result<Renderer, String>> = LazyLock::new(|| Renderer::new());
 
 /// The renderer used to render PDFs with different backends.
 pub struct Renderer {
-    container_id: String,
-    work_dir: TempDir,
-    #[allow(dead_code)]
-    child: Child, // Kept alive to maintain stdin pipe; container dies when this drops
+    docker: docker::Docker,
 }
 
 impl Renderer {
     fn new() -> Result<Self, String> {
         let docker_image =
             env::var("SITRO_DOCKER_IMAGE").unwrap_or_else(|_| DOCKER_IMAGE.trim().to_string());
-        ensure_docker_image(&docker_image)?;
-        let work_dir = Builder::new()
-            .prefix("sitro")
-            .tempdir()
-            .map_err(|e| e.to_string())?;
-
-        let container_name = format!("sitro-{}", uuid::Uuid::new_v4());
-
-        // Start container attached to stdin - when our process dies, stdin closes,
-        // cat exits, and --rm cleans up the container
-        let mut child = Command::new("docker")
-            .args(["run", "--rm", "-i", "--name", &container_name])
-            .args(["--entrypoint", "cat", "-v"])
-            .arg(format!("{}:/work:z", work_dir.path().to_string_lossy()))
-            .arg(&docker_image)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("failed to start docker: {e}"))?;
-
-        // Poll until the container is running
-        let start = Instant::now();
-        let container_id = loop {
-            let output = Command::new("docker")
-                .args(["ps", "-q", "--filter", &format!("name=^{container_name}$")])
-                .output()
-                .map_err(|e| format!("failed to get container id: {e}"))?;
-
-            if !output.status.success() {
-                let error = String::from_utf8_lossy(&output.stderr);
-                let error = error.trim();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(if error.is_empty() {
-                    format!("failed to query Docker: {}", output.status)
-                } else {
-                    format!("failed to query Docker: {error}")
-                });
-            }
-
-            let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !id.is_empty() {
-                break id;
-            }
-
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| format!("failed to check Docker container process: {e}"))?
-            {
-                return Err(format!(
-                    "Docker container exited before it started: {status}"
-                ));
-            }
-
-            if start.elapsed() >= DOCKER_START_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "timed out waiting for Docker container after {} seconds",
-                    DOCKER_START_TIMEOUT.as_secs()
-                ));
-            }
-
-            thread::sleep(DOCKER_POLL_INTERVAL);
-        };
-
+        let max_jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
         Ok(Self {
-            container_id,
-            work_dir,
-            child,
+            docker: docker::Docker::new(docker_image, max_jobs),
         })
     }
 
@@ -140,36 +62,31 @@ impl Renderer {
             _ => {}
         }
 
-        // Create a unique subdirectory for this render to allow parallel execution
-        let render_id = uuid::Uuid::new_v4().to_string();
-        let render_dir = self.work_dir.path().join(&render_id);
-        fs::create_dir_all(&render_dir).map_err(|e| e.to_string())?;
-
-        // Write input PDF
-        fs::write(render_dir.join("file.pdf"), buf).map_err(|e| e.to_string())?;
-
-        // Execute render command
-        let output = Command::new("docker")
-            .args(["exec", &self.container_id, "/opt/bin/entrypoint.sh"])
-            .args([
-                &backend.name(),
-                &options.scale.to_string(),
-                &format!("/work/{render_id}"),
-            ])
-            .output()
-            .map_err(|e| format!("docker exec failed: {e}"))?;
-
-        if !output.status.success() {
-            let _ = fs::remove_dir_all(&render_dir);
-            return Err(format!(
-                "render failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
+        let request = RenderRequest {
+            id: self.docker.next_id(),
+            backend: backend.name(),
+            scale: options.scale,
+            pages: vec![],
+            password: None,
+            annotations: true,
+            timeout_ms: 0,
+            pdf: buf.to_vec(),
+        };
+        let mut pages = vec![];
+        for response in self.docker.request(Request::Render(request), None)? {
+            match response {
+                Response::Page { png, .. } => pages.push(png),
+                Response::PageFailed {
+                    number, failure, ..
+                } => return Err(format!("page {number} failed: {}", failure.message)),
+                Response::Done {
+                    failure: Some(failure),
+                    ..
+                } => return Err(format!("render failed: {}", failure.message)),
+                _ => {}
+            }
         }
-
-        let result = read_output_files(&render_dir, r"(?m)out-(\d+).png");
-        let _ = fs::remove_dir_all(&render_dir);
-        result
+        Ok(pages)
     }
 
     /// Render a PDF and return pixmaps with optional border.
@@ -182,34 +99,6 @@ impl Renderer {
     ) -> Result<Vec<Pixmap>, String> {
         let pages = self.render(backend, buf, options)?;
         render_pages_to_pixmaps(&pages, backend.color(), border_width)
-    }
-}
-
-fn ensure_docker_image(docker_image: &str) -> Result<(), String> {
-    let inspect = Command::new("docker")
-        .args(["image", "inspect", docker_image])
-        .output()
-        .map_err(|e| format!("failed to inspect Docker image: {e}"))?;
-
-    if inspect.status.success() {
-        return Ok(());
-    }
-
-    let pull = Command::new("docker")
-        .args(["pull", docker_image])
-        .output()
-        .map_err(|e| format!("failed to pull Docker image: {e}"))?;
-
-    if pull.status.success() {
-        Ok(())
-    } else {
-        let error = String::from_utf8_lossy(&pull.stderr);
-        let error = error.trim();
-        Err(if error.is_empty() {
-            format!("failed to pull Docker image: {}", pull.status)
-        } else {
-            format!("failed to pull Docker image: {error}")
-        })
     }
 }
 
@@ -376,31 +265,4 @@ fn render_hayro(buf: &[u8], options: &RenderOptions) -> Result<RenderedDocument,
                 .map_err(|e| format!("{:?}", e))
         })
         .collect()
-}
-
-/// Read output PNG files from a directory, matching them against a pattern.
-fn read_output_files(dir: &Path, out_file_pattern: &str) -> Result<RenderedDocument, String> {
-    let mut out_files: Vec<(i32, PathBuf)> = fs::read_dir(dir)
-        .map_err(|_| "failed to read output directory")?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter_map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| {
-                    let captures = regex::Regex::new(out_file_pattern)
-                        .unwrap()
-                        .captures(name)?;
-                    let num_str = captures.get(1)?;
-                    let num: i32 = num_str.as_str().parse().ok()?;
-                    Some((num, path.clone()))
-                })
-        })
-        .collect::<Vec<_>>();
-
-    out_files.sort_by_key(|e| e.0);
-
-    let out_files = out_files.iter().map(|e| fs::read(&e.1).unwrap()).collect();
-
-    Ok(out_files)
 }

@@ -26,5 +26,7 @@ Set `SITRO_DOCKER_IMAGE` to override the image. The Quartz and Hayro backends ru
 #![warn(missing_docs)]
 #![allow(dead_code)]
 
+#[allow(dead_code)]
+mod protocol;
 mod renderer;
 pub use renderer::*;
