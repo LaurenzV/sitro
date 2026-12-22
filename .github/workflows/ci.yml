@@ -83,6 +83,9 @@ jobs:
       - name: Check (no default features)
         run: cargo check --locked --no-default-features
 
+      - name: Check (CLI)
+        run: cargo check --locked --features cli
+
       - name: Run tests
         env:
           SITRO_DOCKER_IMAGE: sitro-ci
