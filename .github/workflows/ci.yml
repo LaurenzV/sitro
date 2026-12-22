@@ -89,4 +89,21 @@ jobs:
       - name: Run tests
         env:
           SITRO_DOCKER_IMAGE: sitro-ci
+          SITRO_REQUIRE_DOCKER: "1"
+        run: cargo test --locked --workspace --all-features
+
+  native:
+    name: Test native backends (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Run tests
         run: cargo test --locked --workspace --all-features
