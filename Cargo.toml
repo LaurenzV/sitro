@@ -1,7 +1,7 @@
 workspace = { members = ["src/pdfium", "src/server"] }
 [package]
 name = "sitro"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 
 [features]
