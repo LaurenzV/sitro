@@ -9,7 +9,7 @@ use core_graphics::context::CGContext;
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::image::CGImageAlphaInfo;
 use foreign_types::ForeignType;
-use objc2::{rc::autoreleasepool, AnyThread};
+use objc2::{AnyThread, rc::autoreleasepool};
 use objc2_core_graphics::CGContext as ObjcCGContext;
 use objc2_foundation::NSData;
 use objc2_pdf_kit::{PDFDisplayBox, PDFDocument, PDFPage};
@@ -21,7 +21,7 @@ struct __CFMutableData(c_void);
 type CFMutableDataRef = *mut __CFMutableData;
 
 #[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> CFMutableDataRef;
     fn CFDataGetLength(data: *const c_void) -> isize;
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
@@ -29,7 +29,7 @@ extern "C" {
 }
 
 #[link(name = "ImageIO", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     fn CGImageDestinationCreateWithData(
         data: CFMutableDataRef,
         type_: *const c_void,

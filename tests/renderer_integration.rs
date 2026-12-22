@@ -1,6 +1,6 @@
 //! Integration tests for PDF renderers.
 
-use sitro::{Backend, RenderOptions, RENDER_INSTANCE};
+use sitro::{Backend, RENDER_INSTANCE, RenderOptions};
 
 const TEST_PDF: &[u8] = include_bytes!("../assets/font_cid_1.pdf");
 
