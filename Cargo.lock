@@ -772,12 +772,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "imagesize"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "029d73f573d8e8d63e6d5020011d3255b28c3ba85d6cf870a07184ed23de9284"
-
-[[package]]
 name = "imgref"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1510,7 +1504,6 @@ dependencies = [
  "core-graphics",
  "foreign-types",
  "hayro",
- "imagesize",
  "objc2",
  "objc2-core-graphics",
  "objc2-foundation",

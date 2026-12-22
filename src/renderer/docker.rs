@@ -1,6 +1,8 @@
+use crate::RenderError;
 use crate::protocol::{self, Request, Response};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -14,14 +16,33 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(60);
 const PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_JOB_BYTES: u64 = 8 << 30;
+const START_FAILURE_TTL: Duration = Duration::from_secs(10);
 const STDERR_LIMIT: usize = 4096;
+const DOCKER_LOCATIONS: &[&str] = &[
+    "/usr/local/bin/docker",
+    "/opt/homebrew/bin/docker",
+    "/usr/bin/docker",
+    "/Applications/Docker.app/Contents/Resources/bin/docker",
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct Config {
+    pub(crate) image: String,
+    pub(crate) docker: Option<PathBuf>,
+    pub(crate) platform: Option<String>,
+    pub(crate) pull: bool,
+    pub(crate) max_jobs: usize,
+    pub(crate) job_memory_mb: Option<u64>,
+    pub(crate) container_memory_mb: Option<u64>,
+}
 
 pub(crate) struct Docker {
-    image: String,
-    max_jobs: usize,
+    config: Config,
     connection: Mutex<Option<Arc<Connection>>>,
+    start_failure: Mutex<Option<(Instant, String)>>,
     next_id: AtomicU64,
     slots: Slots,
+    available: Mutex<Option<(bool, Instant)>>,
 }
 
 struct Connection {
@@ -34,18 +55,19 @@ struct Connection {
 }
 
 enum Failure {
-    Retry(String),
-    Other(String),
+    Retry,
+    Error(RenderError),
 }
 
 impl Docker {
-    pub(crate) fn new(image: String, max_jobs: usize) -> Self {
+    pub(crate) fn new(config: Config) -> Self {
         Self {
-            image,
-            max_jobs: max_jobs.max(1),
+            slots: Slots::new(config.max_jobs),
+            config,
             connection: Mutex::new(None),
+            start_failure: Mutex::new(None),
             next_id: AtomicU64::new(1),
-            slots: Slots::new(max_jobs),
+            available: Mutex::new(None),
         }
     }
 
@@ -53,23 +75,42 @@ impl Docker {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(crate) fn is_available(&self) -> bool {
+        let mut checked = self.available.lock().unwrap();
+        match *checked {
+            Some((true, _)) => return true,
+            Some((false, at)) if at.elapsed() < START_FAILURE_TTL => return false,
+            _ => {}
+        }
+        let available = find_docker(self.config.docker.as_deref()).is_some_and(|docker| {
+            let mut info = Command::new(docker);
+            info.args(["info", "--format", "{{.ServerVersion}}"]);
+            run(info, INSPECT_TIMEOUT).is_ok_and(|(status, _)| status.success())
+        });
+        *checked = Some((available, Instant::now()));
+        available
+    }
+
     pub(crate) fn request(
         &self,
         request: Request,
         timeout: Option<Duration>,
-    ) -> Result<Vec<Response>, String> {
+    ) -> Result<Vec<Response>, RenderError> {
         let body = request.encode();
         if body.len() > protocol::MAX_FRAME {
-            return Err("the document is too large to send to the Docker container".into());
+            return Err(RenderError::Unsupported(
+                "the document is too large to send to the Docker container".into(),
+            ));
         }
         self.connection()?;
         let _slot = self.slots.acquire();
-        match self.attempt(&request, &body, timeout) {
-            Err(Failure::Retry(_)) => self.attempt(&request, &body, timeout),
+        let result = match self.attempt(&request, &body, timeout) {
+            Err(Failure::Retry) => self.attempt(&request, &body, timeout),
             result => result,
-        }
-        .map_err(|e| match e {
-            Failure::Retry(m) | Failure::Other(m) => m,
+        };
+        result.map_err(|e| match e {
+            Failure::Retry => RenderError::Crashed("the Docker container exited".into()),
+            Failure::Error(e) => e,
         })
     }
 
@@ -79,18 +120,17 @@ impl Docker {
         body: &[u8],
         timeout: Option<Duration>,
     ) -> Result<Vec<Response>, Failure> {
-        let connection = self.connection().map_err(Failure::Other)?;
+        let connection = self.connection().map_err(Failure::Error)?;
         let (id, pages) = match request {
             Request::Render(r) => (r.id, r.pages.as_slice()),
             Request::Versions { id } => (*id, [].as_slice()),
         };
-        let exited = || Failure::Retry("the Docker container exited".into());
 
         let (tx, rx) = mpsc::channel();
         connection.pending.lock().unwrap().insert(id, tx);
         if !connection.alive.load(Ordering::Acquire) {
             connection.pending.lock().unwrap().remove(&id);
-            return Err(exited());
+            return Err(Failure::Retry);
         }
         let (written_tx, written_rx) = mpsc::channel::<()>();
         {
@@ -109,40 +149,37 @@ impl Docker {
         if written.is_err() {
             connection.pending.lock().unwrap().remove(&id);
             connection.shut_down();
-            return Err(exited());
+            return Err(Failure::Retry);
         }
 
         let responses = collect(&rx, pages, timeout);
         if responses.is_err() {
             connection.pending.lock().unwrap().remove(&id);
         }
+        let crashed = |message: &str| Failure::Error(RenderError::Crashed(message.into()));
         match responses {
             Ok(responses) => Ok(responses),
-            Err(Collect::Disconnected { started: false }) => Err(exited()),
+            Err(Collect::Disconnected { started: false }) => Err(Failure::Retry),
             Err(Collect::Disconnected { started: true })
                 if connection.aborted.load(Ordering::Acquire) =>
             {
-                Err(exited())
+                Err(Failure::Retry)
             }
             Err(Collect::Disconnected { started: true }) => {
-                Err(Failure::Other("the Docker container exited".into()))
+                Err(crashed("the Docker container exited"))
             }
             Err(Collect::Timeout) => {
                 connection.abort();
-                Err(Failure::Other(
-                    "the Docker container stopped responding".into(),
-                ))
+                Err(crashed("the Docker container stopped responding"))
             }
             Err(Collect::TooLarge) => {
                 connection.abort();
-                Err(Failure::Other(
-                    "the Docker container sent more data than expected".into(),
-                ))
+                Err(crashed("the Docker container sent more data than expected"))
             }
         }
     }
 
-    fn connection(&self) -> Result<Arc<Connection>, String> {
+    fn connection(&self) -> Result<Arc<Connection>, RenderError> {
         let mut connection = self.connection.lock().unwrap();
         if let Some(c) = connection
             .as_ref()
@@ -153,10 +190,25 @@ impl Docker {
         if let Some(old) = connection.take() {
             old.shut_down();
         }
-        let new = Arc::new(Connection::start(&self.image)?);
-        self.slots.resize(self.max_jobs.min(new.slots));
-        *connection = Some(new.clone());
-        Ok(new)
+        let mut start_failure = self.start_failure.lock().unwrap();
+        if let Some((at, message)) = start_failure.as_ref()
+            && at.elapsed() < START_FAILURE_TTL
+        {
+            return Err(RenderError::DockerUnavailable(message.clone()));
+        }
+        match Connection::start(&self.config) {
+            Ok(new) => {
+                *start_failure = None;
+                let new = Arc::new(new);
+                self.slots.resize(self.config.max_jobs.min(new.slots));
+                *connection = Some(new.clone());
+                Ok(new)
+            }
+            Err(message) => {
+                *start_failure = Some((Instant::now(), message.clone()));
+                Err(RenderError::DockerUnavailable(message))
+            }
+        }
     }
 }
 
@@ -218,19 +270,33 @@ fn collect(
 }
 
 impl Connection {
-    fn start(image: &str) -> Result<Self, String> {
-        ensure_image(image)?;
-        let mut child = Command::new("docker")
-            .args(["run", "--rm", "-i", "--init"])
+    fn start(config: &Config) -> Result<Self, String> {
+        let docker = find_docker(config.docker.as_deref()).ok_or_else(|| {
+            "couldn't find the `docker` command; install Docker or set SITRO_DOCKER".to_string()
+        })?;
+        ensure_image(&docker, config)?;
+
+        let mut command = Command::new(&docker);
+        command
+            .args(["run", "--rm", "-i", "--init", "--pull", "never"])
             .args(["--label", &format!("sitro.pid={}", std::process::id())])
             .args(["--network", "none", "--cap-drop", "ALL"])
-            .args([
-                "--security-opt",
-                "no-new-privileges",
-                "--pids-limit",
-                "4096",
-            ])
-            .arg(image)
+            .args(["--security-opt", "no-new-privileges"])
+            .arg(format!(
+                "--pids-limit={}",
+                (config.max_jobs * 512).max(4096)
+            ));
+        if let Some(platform) = &config.platform {
+            command.args(["--platform", platform]);
+        }
+        if let Some(megabytes) = config.job_memory_mb {
+            command.args(["--env", &format!("SITRO_JOB_MEMORY_MB={megabytes}")]);
+        }
+        if let Some(megabytes) = config.container_memory_mb {
+            command.arg(format!("--memory={megabytes}m"));
+        }
+        let mut child = command
+            .arg(&config.image)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -357,17 +423,57 @@ impl Drop for Connection {
     }
 }
 
-fn ensure_image(image: &str) -> Result<(), String> {
-    let mut inspect = Command::new("docker");
-    inspect.args(["image", "inspect", image]);
+fn find_docker(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let on_path = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("docker"))
+            .find(|p| p.is_file())
+    });
+    on_path.or_else(|| {
+        let home = std::env::var_os("HOME").map(|h| Path::new(&h).join(".docker/bin/docker"));
+        home.into_iter()
+            .chain(DOCKER_LOCATIONS.iter().map(PathBuf::from))
+            .find(|p| p.is_file())
+    })
+}
+
+fn ensure_image(docker: &Path, config: &Config) -> Result<(), String> {
+    let mut inspect = Command::new(docker);
+    inspect.args(["image", "inspect"]);
+
+    if let Some(platform) = &config.platform {
+        inspect.args(["--platform", platform]);
+    }
+
+    inspect.arg(&config.image);
     let (status, _) =
         run(inspect, INSPECT_TIMEOUT).map_err(|e| format!("failed to run Docker: {e}"))?;
+
     if status.success() {
         return Ok(());
     }
 
-    let mut pull = Command::new("docker");
-    pull.args(["pull", image]);
+    if !config.pull {
+        let platform = config
+            .platform
+            .as_ref()
+            .map_or(String::new(), |p| format!(" for {p}"));
+
+        return Err(format!(
+            "the image {} isn't available locally{platform}, and pulling is disabled",
+            config.image
+        ));
+    }
+
+    let mut pull = Command::new(docker);
+    pull.arg("pull");
+    if let Some(platform) = &config.platform {
+        pull.args(["--platform", platform]);
+    }
+    pull.arg(&config.image);
     let (status, stderr) =
         run(pull, PULL_TIMEOUT).map_err(|e| format!("failed to pull the Docker image: {e}"))?;
     if status.success() {
