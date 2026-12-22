@@ -1,6 +1,27 @@
 ARG BUILD_JOBS=2
+ARG UBUNTU=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+ARG RUST=rust:1.100-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd
+ARG NODE=node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202
 
-FROM ubuntu:26.04 AS base
+ARG PDFIUM_VERSION=7947
+ARG PDFIUM_SHA256_ARM64=4af22363364962975d823979d07769581a4ca5d9a0d4a4117a06e5bb6d2c8e2d
+ARG PDFIUM_SHA256_X64=f73d69d309fe1f33cc7269dcc99be31ec44e1cf608e31d7e2fcc6545fc2f9323
+ARG POPPLER_VERSION=26.07.0
+ARG POPPLER_SHA256=304832f48f8a47fdca90c6b6d1f684e68f37c10c9a0726f345f4ca9df4ca01e2
+ARG MUPDF_VERSION=1.28.0
+ARG MUPDF_SHA256=21c7f064903154f1c3a7458bee81f130fc36f9b5147ea13328f9980e02d2dea2
+ARG GHOSTSCRIPT_VERSION=10.07.1
+ARG GHOSTSCRIPT_TAG=gs10071
+ARG GHOSTSCRIPT_SHA256=2fc74362f9be6fae1b0a65d38fdcfd4f0b518cc3b07c5581fb661eb4d2e15251
+ARG PDFBOX_VERSION=3.0.8
+ARG PDFBOX_SHA256=f6b3a80c39747ff0ef5d06708bc03882152403de58dbef4a1fbffbee568eceb1
+ARG JAI_IMAGEIO_VERSION=1.4.0
+ARG JAI_IMAGEIO_CORE_SHA256=8ad3c68e9efffb10ac87ff8bc589adf64b04a729c5194c079efd0643607fd72a
+ARG JAI_IMAGEIO_JPEG2000_SHA256=07fb6e3a3040122b846c5e52520033175c3251e2ec8830df82f87cb21f388bb1
+ARG SERENITY_COMMIT=e22c1f2df8bdf7dc3ff6f39460d72aaf0c8bbaa5
+ARG ADOBE_ICC_SHA256=92043b7c3ca5a25a0f6975d0cdc57db60a67dcb9ebdfb15b16267311beb58f94
+
+FROM ${UBUNTU} AS base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -14,7 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     poppler-data \
     && rm -rf /var/lib/apt/lists/*
 
-FROM --platform=$BUILDPLATFORM ubuntu:26.04 AS source-download-base
+FROM --platform=$BUILDPLATFORM ${UBUNTU} AS source-download-base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -25,14 +46,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM source-download-base AS pdfium-source
 
 ARG TARGETARCH
-RUN PDFIUM_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") && \
-    curl -L -o /tmp/pdfium.tgz \
-    "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7947/pdfium-linux-${PDFIUM_ARCH}.tgz" && \
+ARG PDFIUM_VERSION
+ARG PDFIUM_SHA256_ARM64
+ARG PDFIUM_SHA256_X64
+RUN if [ "$TARGETARCH" = "arm64" ]; then arch=arm64; sha="$PDFIUM_SHA256_ARM64"; else arch=x64; sha="$PDFIUM_SHA256_X64"; fi && \
+    curl -fL -o /tmp/pdfium.tgz \
+    "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F${PDFIUM_VERSION}/pdfium-linux-${arch}.tgz" && \
+    echo "$sha  /tmp/pdfium.tgz" | sha256sum -c - && \
     mkdir -p /opt/pdfium && \
     tar -xzf /tmp/pdfium.tgz -C /opt/pdfium && \
     rm /tmp/pdfium.tgz
 
-FROM rust:latest AS rust-build
+FROM ${RUST} AS rust-build
 
 COPY --from=pdfium-source /opt/pdfium /opt/pdfium
 
@@ -58,10 +83,14 @@ RUN cargo build --release -j "$BUILD_JOBS"
 
 FROM source-download-base AS poppler-source
 
+ARG POPPLER_VERSION
+ARG POPPLER_SHA256
 WORKDIR /build
-RUN curl -L -o poppler.tar.xz \
-    "https://poppler.freedesktop.org/poppler-26.07.0.tar.xz" \
+RUN curl -fL -o poppler.tar.xz \
+    "https://poppler.freedesktop.org/poppler-${POPPLER_VERSION}.tar.xz" \
+    && echo "$POPPLER_SHA256  poppler.tar.xz" | sha256sum -c - \
     && tar -xf poppler.tar.xz \
+    && mv "poppler-${POPPLER_VERSION}" poppler \
     && rm poppler.tar.xz
 
 FROM base AS poppler-build
@@ -82,9 +111,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=poppler-source /build/poppler-26.07.0 /build/poppler-26.07.0
+COPY --from=poppler-source /build/poppler /build/poppler
 
-WORKDIR /build/poppler-26.07.0
+WORKDIR /build/poppler
 RUN cmake -S . -B build \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF \
@@ -104,10 +133,14 @@ RUN cmake -S . -B build \
 
 FROM source-download-base AS mupdf-source
 
+ARG MUPDF_VERSION
+ARG MUPDF_SHA256
 WORKDIR /build
-RUN curl -L -o mupdf.tar.gz \
-    "https://mupdf.com/downloads/archive/mupdf-1.28.0-source.tar.gz" \
+RUN curl -fL -o mupdf.tar.gz \
+    "https://mupdf.com/downloads/archive/mupdf-${MUPDF_VERSION}-source.tar.gz" \
+    && echo "$MUPDF_SHA256  mupdf.tar.gz" | sha256sum -c - \
     && tar -xzf mupdf.tar.gz \
+    && mv "mupdf-${MUPDF_VERSION}-source" mupdf \
     && rm mupdf.tar.gz
 
 FROM base AS mupdf-build
@@ -121,17 +154,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=mupdf-source /build/mupdf-1.28.0-source /build/mupdf-1.28.0-source
+COPY --from=mupdf-source /build/mupdf /build/mupdf
 
-WORKDIR /build/mupdf-1.28.0-source
+WORKDIR /build/mupdf
 RUN make HAVE_X11=no HAVE_GLUT=no -j"$BUILD_JOBS"
 
 FROM source-download-base AS ghostscript-source
 
+ARG GHOSTSCRIPT_VERSION
+ARG GHOSTSCRIPT_TAG
+ARG GHOSTSCRIPT_SHA256
 WORKDIR /build
-RUN curl -L -o gs.tar.gz \
-    "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/gs10071/ghostscript-10.07.1.tar.gz" \
+RUN curl -fL -o gs.tar.gz \
+    "https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/${GHOSTSCRIPT_TAG}/ghostscript-${GHOSTSCRIPT_VERSION}.tar.gz" \
+    && echo "$GHOSTSCRIPT_SHA256  gs.tar.gz" | sha256sum -c - \
     && tar -xzf gs.tar.gz \
+    && mv "ghostscript-${GHOSTSCRIPT_VERSION}" ghostscript \
     && rm gs.tar.gz
 
 FROM base AS ghostscript-build
@@ -145,39 +183,56 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libtiff-dev \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghostscript-source /build/ghostscript-10.07.1 /build/ghostscript-10.07.1
+COPY --from=ghostscript-source /build/ghostscript /build/ghostscript
 
-WORKDIR /build/ghostscript-10.07.1
+WORKDIR /build/ghostscript
 RUN ./configure && make -j"$BUILD_JOBS"
 
-FROM node:24-bookworm-slim AS pdfjs
+FROM ${NODE} AS pdfjs
 
 WORKDIR /opt/pdfjs
 COPY src/pdfjs/package.json src/pdfjs/package-lock.json* ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 COPY src/pdfjs/pdfjs_render.mjs ./
 
 FROM base AS pdfbox-download
 
 RUN apt-get update && apt-get install -y --no-install-recommends curl default-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
-RUN curl -L -o /tmp/pdfbox.jar \
-    "https://dlcdn.apache.org/pdfbox/3.0.8/pdfbox-app-3.0.8.jar" && \
-    curl -L -o /tmp/jai-imageio-core.jar \
-    "https://repo1.maven.org/maven2/com/github/jai-imageio/jai-imageio-core/1.4.0/jai-imageio-core-1.4.0.jar" && \
-    curl -L -o /tmp/jai-imageio-jpeg2000.jar \
-    "https://repo1.maven.org/maven2/com/github/jai-imageio/jai-imageio-jpeg2000/1.4.0/jai-imageio-jpeg2000-1.4.0.jar"
+ARG PDFBOX_VERSION
+ARG PDFBOX_SHA256
+ARG JAI_IMAGEIO_VERSION
+ARG JAI_IMAGEIO_CORE_SHA256
+ARG JAI_IMAGEIO_JPEG2000_SHA256
+RUN curl -fL -o /tmp/pdfbox.jar \
+    "https://archive.apache.org/dist/pdfbox/${PDFBOX_VERSION}/pdfbox-app-${PDFBOX_VERSION}.jar" && \
+    curl -fL -o /tmp/jai-imageio-core.jar \
+    "https://repo1.maven.org/maven2/com/github/jai-imageio/jai-imageio-core/${JAI_IMAGEIO_VERSION}/jai-imageio-core-${JAI_IMAGEIO_VERSION}.jar" && \
+    curl -fL -o /tmp/jai-imageio-jpeg2000.jar \
+    "https://repo1.maven.org/maven2/com/github/jai-imageio/jai-imageio-jpeg2000/${JAI_IMAGEIO_VERSION}/jai-imageio-jpeg2000-${JAI_IMAGEIO_VERSION}.jar" && \
+    printf '%s  %s\n' \
+        "$PDFBOX_SHA256" /tmp/pdfbox.jar \
+        "$JAI_IMAGEIO_CORE_SHA256" /tmp/jai-imageio-core.jar \
+        "$JAI_IMAGEIO_JPEG2000_SHA256" /tmp/jai-imageio-jpeg2000.jar \
+        | sha256sum -c -
 
 COPY src/pdfbox/PdfboxWorker.java /build/pdfbox/PdfboxWorker.java
 RUN javac -cp /tmp/pdfbox.jar -d /build/pdfbox/classes /build/pdfbox/PdfboxWorker.java
 
-FROM ubuntu:26.04 AS lagom-build
+FROM source-download-base AS adobe-icc-download
+
+ARG ADOBE_ICC_SHA256
+RUN curl -fL -o /tmp/adobe-icc-profiles.zip \
+    "https://download.adobe.com/pub/adobe/iccprofiles/win/AdobeICCProfilesCS4Win_end-user.zip" \
+    && echo "$ADOBE_ICC_SHA256  /tmp/adobe-icc-profiles.zip" | sha256sum -c -
+
+FROM ${UBUNTU} AS lagom-build
 
 ARG BUILD_JOBS
+ARG SERENITY_COMMIT
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     cmake \
-    curl \
     git \
     ninja-build \
     pkg-config \
@@ -193,11 +248,12 @@ WORKDIR /build
 RUN git init serenity \
     && cd serenity \
     && git remote add origin https://github.com/SerenityOS/serenity.git \
-    && git fetch --depth 1 origin e22c1f2df8bdf7dc3ff6f39460d72aaf0c8bbaa5 \
+    && git fetch --depth 1 origin "$SERENITY_COMMIT" \
     && git checkout --detach FETCH_HEAD
 
 COPY docker/serenity-scale.patch /tmp/serenity-scale.patch
 RUN cd serenity && git apply /tmp/serenity-scale.patch
+COPY --from=adobe-icc-download /tmp/adobe-icc-profiles.zip /build/serenity/Build/caches/AdobeICCProfiles/adobe-icc-profiles.zip
 
 WORKDIR /build/serenity/Build/lagom
 RUN cmake -GNinja -S /build/serenity/Meta/Lagom -B . \
@@ -207,7 +263,8 @@ RUN cmake -GNinja -S /build/serenity/Meta/Lagom -B . \
     -DBUILD_LAGOM=ON \
     -DBUILD_SHARED_LIBS=OFF \
     -DENABLE_LAGOM_LIBWEB=OFF \
-    -DENABLE_LAGOM_LADYBIRD=OFF
+    -DENABLE_LAGOM_LADYBIRD=OFF \
+    -DENABLE_COMMONMARK_SPEC_DOWNLOAD=OFF
 RUN ninja -j "$BUILD_JOBS" pdf
 
 FROM base AS final
@@ -221,18 +278,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && fc-cache -f
 
-COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=pdfjs /usr/local/bin/node /usr/local/bin/node
 
 RUN mkdir -p /opt/bin
 
 COPY --from=server /build/server/target/release/sitro-server /opt/bin/sitro-server
 COPY --from=pdfium /build/pdfium/target/release/pdfium /opt/bin/pdfium
 COPY --from=pdfium /usr/lib/libpdfium.so /usr/lib/libpdfium.so
-COPY --from=poppler-build /build/poppler-26.07.0/build/utils/pdftoppm /opt/bin/pdftoppm
-COPY --from=mupdf-build /build/mupdf-1.28.0-source/build/release/mutool /opt/bin/mutool
-COPY --from=ghostscript-build /build/ghostscript-10.07.1/bin/gs /opt/bin/gs
-COPY --from=ghostscript-build /build/ghostscript-10.07.1/Resource /opt/ghostscript/Resource
-COPY --from=ghostscript-build /build/ghostscript-10.07.1/iccprofiles /opt/ghostscript/iccprofiles
+COPY --from=poppler-build /build/poppler/build/utils/pdftoppm /opt/bin/pdftoppm
+COPY --from=mupdf-build /build/mupdf/build/release/mutool /opt/bin/mutool
+COPY --from=ghostscript-build /build/ghostscript/bin/gs /opt/bin/gs
+COPY --from=ghostscript-build /build/ghostscript/Resource /opt/ghostscript/Resource
+COPY --from=ghostscript-build /build/ghostscript/iccprofiles /opt/ghostscript/iccprofiles
 COPY --from=pdfjs /opt/pdfjs /opt/pdfjs
 COPY --from=pdfbox-download /tmp/pdfbox.jar /opt/pdfbox/pdfbox.jar
 COPY --from=pdfbox-download /tmp/jai-imageio-core.jar /opt/pdfbox/jai-imageio-core.jar
@@ -242,6 +299,24 @@ COPY --from=lagom-build /build/serenity/Build/lagom/bin/pdf /opt/bin/serenity-pd
 COPY --from=lagom-build /build/serenity/Build/lagom/Root/res /opt/serenity/res
 
 RUN ldconfig
+
+ARG PDFIUM_VERSION
+ARG POPPLER_VERSION
+ARG MUPDF_VERSION
+ARG GHOSTSCRIPT_VERSION
+ARG PDFBOX_VERSION
+ARG SERENITY_COMMIT
+RUN mkdir -p /opt/sitro && { \
+        echo "pdfium chromium/${PDFIUM_VERSION}"; \
+        echo "mupdf ${MUPDF_VERSION}"; \
+        echo "poppler ${POPPLER_VERSION}"; \
+        echo "ghostscript ${GHOSTSCRIPT_VERSION}"; \
+        echo "pdfbox ${PDFBOX_VERSION}"; \
+        echo "pdfjs $(node -p 'require("/opt/pdfjs/node_modules/pdfjs-dist/package.json").version')"; \
+        echo "serenity ${SERENITY_COMMIT}"; \
+        echo "java $(java -version 2>&1 | head -n 1)"; \
+        echo "node $(node --version)"; \
+    } > /opt/sitro/versions.txt
 
 ENV GS_LIB=/opt/ghostscript/Resource/Init:/opt/ghostscript/Resource/Font:/opt/ghostscript/iccprofiles
 ENV PATH="/opt/bin:${PATH}"
