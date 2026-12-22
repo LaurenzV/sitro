@@ -324,4 +324,8 @@ ENV PATH="/opt/bin:${PATH}"
 RUN useradd --system --create-home --uid 10001 sitro
 USER sitro
 
+LABEL org.opencontainers.image.title="sitro-backends" \
+    org.opencontainers.image.description="The PDF rendering backends used by sitro" \
+    org.opencontainers.image.source="https://github.com/LaurenzV/sitro"
+
 ENTRYPOINT ["/opt/bin/sitro-server"]

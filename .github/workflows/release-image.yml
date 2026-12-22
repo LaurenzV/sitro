@@ -70,25 +70,27 @@ jobs:
         with:
           driver-opts: image=moby/buildkit:v0.33.0@sha256:6c2fa84a6b61ccd72899dde4239f8d5717f05f9a8ca6f3cad185fb1a95a94de3
 
+      # `docker save` would keep the layers as the runner's Docker stores them, which can be uncompressed.
       - name: Build
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           docker buildx build \
             --platform "linux/${{ matrix.arch }}" \
             --build-arg BUILD_JOBS="$(nproc)" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             -f docker/Dockerfile \
             -t sitro-release-test \
-            --load \
+            --output "type=docker,dest=image-${{ matrix.arch }}.tar,compression=gzip,force-compression=true" \
             .
-
-      - name: Save the image
-        run: |
-          set -o pipefail
-          docker save sitro-release-test | gzip > "image-${{ matrix.arch }}.tar.gz"
+          docker load --input "image-${{ matrix.arch }}.tar"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-${{ matrix.arch }}
-          path: image-${{ matrix.arch }}.tar.gz
+          path: image-${{ matrix.arch }}.tar
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
@@ -137,11 +139,15 @@ jobs:
           set -o pipefail
           refs=()
           for arch in amd64 arm64; do
-            docker load --input "images/image-$arch.tar.gz"
+            docker load --input "images/image-$arch.tar"
             docker tag sitro-release-test "$IMAGE:$VERSION-$arch"
             pushed="$(docker push "$IMAGE:$VERSION-$arch" | sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' | tail -n 1)"
             if [[ ! "$pushed" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "Couldn't read the pushed digest of $arch" >&2
+              exit 1
+            fi
+            if ! docker buildx imagetools inspect --raw "$IMAGE@$pushed" | jq -e 'all(.layers[]; .mediaType | endswith("gzip"))' > /dev/null; then
+              echo "The $arch image has uncompressed layers" >&2
               exit 1
             fi
             refs+=("$IMAGE@$pushed")
