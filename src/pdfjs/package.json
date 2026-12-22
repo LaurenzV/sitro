@@ -9,6 +9,6 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "pdfjs-dist": "6.1.200"
+    "pdfjs-dist": "6.5.438"
   }
 }

@@ -159,7 +159,7 @@ COPY src/pdfjs/pdfjs_render.mjs ./
 
 FROM base AS pdfbox-download
 
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+RUN apt-get update && apt-get install -y --no-install-recommends curl default-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
 RUN curl -L -o /tmp/pdfbox.jar \
     "https://dlcdn.apache.org/pdfbox/3.0.8/pdfbox-app-3.0.8.jar" && \
@@ -167,6 +167,9 @@ RUN curl -L -o /tmp/pdfbox.jar \
     "https://repo1.maven.org/maven2/com/github/jai-imageio/jai-imageio-core/1.4.0/jai-imageio-core-1.4.0.jar" && \
     curl -L -o /tmp/jai-imageio-jpeg2000.jar \
     "https://repo1.maven.org/maven2/com/github/jai-imageio/jai-imageio-jpeg2000/1.4.0/jai-imageio-jpeg2000-1.4.0.jar"
+
+COPY src/pdfbox/PdfboxWorker.java /build/pdfbox/PdfboxWorker.java
+RUN javac -cp /tmp/pdfbox.jar -d /build/pdfbox/classes /build/pdfbox/PdfboxWorker.java
 
 FROM ubuntu:26.04 AS lagom-build
 
@@ -229,6 +232,7 @@ COPY --from=pdfjs /opt/pdfjs /opt/pdfjs
 COPY --from=pdfbox-download /tmp/pdfbox.jar /opt/pdfbox/pdfbox.jar
 COPY --from=pdfbox-download /tmp/jai-imageio-core.jar /opt/pdfbox/jai-imageio-core.jar
 COPY --from=pdfbox-download /tmp/jai-imageio-jpeg2000.jar /opt/pdfbox/jai-imageio-jpeg2000.jar
+COPY --from=pdfbox-download /build/pdfbox/classes/PdfboxWorker.class /opt/pdfbox/PdfboxWorker.class
 COPY --from=lagom-build /build/serenity/Build/lagom/bin/pdf /opt/bin/serenity-pdf
 COPY --from=lagom-build /build/serenity/Build/lagom/Root/res /opt/serenity/res
 

@@ -1,6 +1,9 @@
+mod pool;
 #[path = "../../protocol.rs"]
 #[allow(dead_code)]
 mod protocol;
+
+use pool::{Pool, WorkRequest};
 
 use protocol::{Failure, FailureKind, RenderRequest, Request, Response};
 use std::cell::RefCell;
@@ -23,6 +26,24 @@ const VERSIONS_FILE: &str = "/opt/sitro/versions.txt";
 const OOM_WRAPPER: &str = "echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec \"$@\"";
 
 type Output = Arc<Mutex<BufWriter<Stdout>>>;
+
+static PDFBOX: Pool = Pool::new("PDFBox", "/", |megabytes| {
+    vec![
+        "java".to_string(),
+        format!("-Xmx{megabytes}m"),
+        "-cp".to_string(),
+        "/opt/pdfbox/*:/opt/pdfbox".to_string(),
+        "PdfboxWorker".to_string(),
+    ]
+});
+static PDFJS: Pool = Pool::new("pdf.js", "/opt/pdfjs", |megabytes| {
+    vec![
+        "node".to_string(),
+        format!("--max-old-space-size={megabytes}"),
+        "/opt/pdfjs/pdfjs_render.mjs".to_string(),
+        "--serve".to_string(),
+    ]
+});
 
 fn main() {
     let slots = thread::available_parallelism().map_or(2, |n| n.get());
@@ -198,7 +219,7 @@ impl Job<'_> {
         if !(r.scale.is_finite() && r.scale > 0.0) {
             return Some(Failure::new(FailureKind::Unsupported, "invalid scale"));
         }
-        if !r.annotations && matches!(r.backend.as_str(), "mupdf" | "pdfbox" | "serenity") {
+        if !r.annotations && matches!(r.backend.as_str(), "mupdf" | "serenity") {
             return Some(Failure::new(
                 FailureKind::Unsupported,
                 format!("{} can't hide annotations", r.backend),
@@ -356,48 +377,29 @@ impl Job<'_> {
     }
 
     fn pdfbox(&self) -> Result<(), Failure> {
-        let mut common = vec![
-            "-Xmx2g".to_string(),
-            "-cp".to_string(),
-            "/opt/pdfbox/*".to_string(),
-            "org.apache.pdfbox.tools.PDFBox".to_string(),
-            "render".to_string(),
-            "-format=png".to_string(),
-            format!("-i={}", self.input()),
-            format!("-dpi={}", self.dpi()),
-            format!("-prefix={}", self.out("out")),
-        ];
-        if let Some(password) = &self.request.password {
-            common.push(format!("-password={password}"));
-        }
-        if self.request.pages.is_empty() {
-            return self.exec("java", &common, Limit::None);
-        }
-        self.each_page(|page| {
-            let mut args = common.clone();
-            args.push(format!("-page={page}"));
-            self.exec("java", &args, Limit::None)
-        })
+        self.pooled(&PDFBOX, self.dpi())
     }
 
     fn pdfjs(&self) -> Result<(), Failure> {
-        let mut args = vec![
-            "--max-old-space-size=4096".to_string(),
-            "/opt/pdfjs/pdfjs_render.mjs".to_string(),
-            self.input(),
-            self.dir.to_string_lossy().into_owned(),
-            self.request.scale.to_string(),
-        ];
-        if let Some(pages) = self.page_list() {
-            args.extend(["--pages".to_string(), pages]);
+        self.pooled(&PDFJS, self.request.scale.to_string())
+    }
+
+    fn pooled(&self, pool: &Pool, scale: String) -> Result<(), Failure> {
+        let failures = pool.run(&self.work_request(scale), self.deadline)?;
+        self.failed_pages.borrow_mut().extend(failures);
+        Ok(())
+    }
+
+    fn work_request(&self, scale: String) -> WorkRequest<'_> {
+        WorkRequest {
+            id: self.request.id,
+            input: self.dir.join("file.pdf").to_string_lossy().into_owned(),
+            output: self.dir.to_string_lossy().into_owned(),
+            scale,
+            pages: &self.request.pages,
+            annotations: self.request.annotations,
+            password: self.request.password.as_deref(),
         }
-        if let Some(password) = &self.request.password {
-            args.extend(["--password".to_string(), password.clone()]);
-        }
-        if !self.request.annotations {
-            args.push("--no-annotations".to_string());
-        }
-        self.exec_in("node", &args, Limit::None, Path::new("/opt/pdfjs"))
     }
 
     fn serenity(&self) -> Result<(), Failure> {
@@ -468,18 +470,8 @@ impl Job<'_> {
     }
 
     fn exec(&self, program: &str, args: &[String], limit: Limit) -> Result<(), Failure> {
-        self.exec_in(program, args, limit, self.dir)
-    }
-
-    fn exec_in(
-        &self,
-        program: &str,
-        args: &[String],
-        limit: Limit,
-        cwd: &Path,
-    ) -> Result<(), Failure> {
         let mut command = limited(program, args, limit);
-        command.current_dir(cwd).stdout(Stdio::null());
+        command.current_dir(self.dir).stdout(Stdio::null());
         self.wait(command).map(|_| ())
     }
 
@@ -563,7 +555,6 @@ impl Job<'_> {
 enum Limit {
     AddressSpace,
     Data,
-    None,
 }
 
 fn limited(program: &str, args: &[String], limit: Limit) -> Command {
@@ -578,7 +569,6 @@ fn limited(program: &str, args: &[String], limit: Limit) -> Command {
         Limit::Data => {
             command.arg(format!("--data={}", memory_limit()));
         }
-        Limit::None => {}
     }
     command.arg("--").arg(program).args(args);
     command
